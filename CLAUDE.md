@@ -6,13 +6,13 @@ A Fabric mod that adds star/favorite toggles to the villager trading UI. Favorit
 
 ## Tech Stack
 
-- **Minecraft**: 26.3 (unobfuscated — no mappings needed)
-- **Fabric Loader**: 0.19.5
-- **Fabric API**: 0.160.6+26.3
-- **Fabric Loom**: 1.18.2 (Gradle 9.7.1)
+- **Minecraft**: 26.4-rc-1 (unobfuscated — no mappings needed)
+- **Fabric Loader**: 0.20.1
+- **Fabric API**: 0.169.1+26.4
+- **Fabric Loom**: 1.19.7 (Gradle 9.9.3)
 - **Java**: 25
-- **YACL**: 3.9.6+26.3-fabric (soft dependency, via Modrinth Maven `maven.modrinth:yacl`)
-- **ModMenu**: 21.0.0-beta.1 (soft dependency)
+- **YACL**: 3.9.11+26.4-fabric (soft dependency, via Modrinth Maven `maven.modrinth:yacl`)
+- **ModMenu**: 22.0.0-beta.2 (soft dependency)
 
 ## Build
 
@@ -47,3 +47,10 @@ YACL config screen with option for:
 
 Config class: `HandyTraderConfig` — JSON file at `config/handytrader.json` (with one-shot migration from `config/handytraders.json`).
 Per-villager favorites stored at `config/handytrader-favorites.json` (with one-shot migration from `config/handytraders-favorites.json`).
+
+## Client game tests
+
+`./gradlew runClientGameTest` (with `JAVA_HOME` on JDK 25) launches a real client in a fresh world and
+runs `src/gametest` (never shipped), saving screenshots to `build/run/clientGameTest/screenshots/`.
+Run it on every Minecraft port: it caught 26.4 breaks that compiled clean and passed `audit_mixins.py`.
+

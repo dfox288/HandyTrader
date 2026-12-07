@@ -4,6 +4,11 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.ScrollableLayout;
+import net.minecraft.client.gui.components.events.ContainerEventHandler;
+import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -15,6 +20,7 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import dev.handy.mods.handytrader.client.TradeFavorites;
@@ -30,6 +36,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,37 +45,36 @@ import java.util.UUID;
 @Mixin(MerchantScreen.class)
 public abstract class MerchantScreenMixin extends AbstractContainerScreen<MerchantMenu> {
 
-	@Shadow private int shopItem;
-	@Shadow int scrollOff;
+	/** Index (in the client's, i.e. our sorted, offer list) of the selected trade. */
+	@Shadow private int selectedOfferIndex;
+	/** Scroll area holding one button per trade, rebuilt by {@code tradesChanged()}. */
+	@Shadow private @Nullable ScrollableLayout tradeArea;
 
 	/**
 	 * Vanilla's trade-selection routine: sets the selection hint, auto-fills the payment
-	 * slots from the player's inventory via {@code tryMoveItems(shopItem)}, and sends the
+	 * slots from the player's inventory via {@code tryMoveItems(index)}, and sends the
 	 * select-trade packet (which our {@link #handytrader$remapSelectTradeIndex} remaps from
-	 * sorted back to server order). Shadowed so the bulk-trade loop can reuse it instead of
-	 * reimplementing selection. Private on {@code MerchantScreen}; the throwing body is a
-	 * placeholder discarded at mixin-apply time.
+	 * sorted back to server order). Shadowed so the bulk-trade loop can reuse it.
 	 */
-	@Shadow private void postButtonClick() { throw new AssertionError(); }
+	@Shadow private void selectTrade(int index) { throw new AssertionError(); }
+
+	/** Rebuilds the trade buttons from {@code menu.getOffers()}; vanilla runs it on every offer update. */
+	@Shadow private void tradesChanged() { throw new AssertionError(); }
 
 	/** Result slot index in {@link MerchantMenu} (PAYMENT1=0, PAYMENT2=1, RESULT=2). */
 	@Unique private static final int RESULT_SLOT = 2;
 	@Unique private UUID handytrader$villagerUUID;
-	@Unique private boolean handytrader$needsSort = true;
 	/** Maps sorted index -> original server index. Null when no reordering active. */
 	@Unique private int[] handytrader$sortedToActual;
 	/** Snapshot of the server's original offer order, captured before first sort. */
 	@Unique private List<MerchantOffer> handytrader$originalOffers;
 	/** Tracks the MerchantOffers reference to detect server-side replacements (restock/level-up). */
 	@Unique private MerchantOffers handytrader$lastKnownOffers;
+	/** The trade buttons in offer order (button i shows offer i), captured after each rebuild. */
+	@Unique private final List<AbstractWidget> handytrader$tradeButtons = new ArrayList<>();
 
 	@Unique private static final int BOOKMARK_SIZE = 7;
 	@Unique private static final int BOOKMARK_INSET = 1;
-	@Unique private static final int BUTTON_X_OFFSET = 5;
-	@Unique private static final int BUTTON_Y_OFFSET = 17;
-	@Unique private static final int BUTTON_WIDTH = 88;
-	@Unique private static final int BUTTON_HEIGHT = 20;
-	@Unique private static final int VISIBLE_BUTTONS = 7;
 
 	@Unique
 	private record BookmarkPalette(int fill, int highlight, int shadow) {}
@@ -84,52 +90,43 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 		super(menu, playerInventory, title);
 	}
 
-	@Inject(method = "init()V", at = @At("TAIL"))
-	private void handytrader$captureVillager(CallbackInfo ci) {
+	// 26.4's MerchantScreen no longer declares init(), and Mixin only resolves methods the
+	// target declares, so capture the villager when the screen is constructed instead.
+	@Inject(method = "<init>", at = @At("TAIL"))
+	private void handytrader$captureVillager(MerchantMenu menu, Inventory inventory, Component title,
+											  CallbackInfo ci) {
 		Entity target = Minecraft.getInstance().crosshairPickEntity;
 		if (target != null) {
 			this.handytrader$villagerUUID = target.getUUID();
 		}
-		this.handytrader$needsSort = true;
 		this.handytrader$originalOffers = null;
 		this.handytrader$lastKnownOffers = null;
 	}
 
 	// -- Sort favorites to top --
 	//
-	// This hook lives on extractContents HEAD rather than tick() despite the
-	// per-frame call rate, because MerchantScreen does not declare its own
-	// tick() — it inherits from Screen — and Mixin only resolves @Inject
-	// targets against methods declared on the target class, not inherited
-	// ones. A tick()V inject on this mixin fails with "could not find any
-	// targets matching tick()V" at class load. Per-frame cost here is
-	// negligible (one ref-equality check + one boolean read) thanks to the
-	// needsSort gate; the body only runs on actual triggers.
-	@Inject(method = "extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIF)V", at = @At("HEAD"))
-	private void handytrader$sortIfNeeded(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY,
-										   float partialTick, CallbackInfo ci) {
+	// 26.4 rebuilds the trade buttons in tradesChanged(), which vanilla runs whenever the
+	// server sends offers (screen open, after a trade, restock, level-up). Sorting the live
+	// offer list at its HEAD means the buttons are built in favorites-first order. A bookmark
+	// toggle calls tradesChanged() itself to re-sort.
+	@Inject(method = "tradesChanged()V", at = @At("HEAD"))
+	private void handytrader$sortOffers(CallbackInfo ci) {
 		// Detect server-side offer replacement (restock, level-up, etc.)
 		MerchantOffers currentOffers = this.menu.getOffers();
-		if (handytrader$lastKnownOffers != null && currentOffers != handytrader$lastKnownOffers) {
+		if (currentOffers != handytrader$lastKnownOffers) {
 			handytrader$originalOffers = null;
-			handytrader$needsSort = true;
 		}
 		handytrader$lastKnownOffers = currentOffers;
-
-		if (!handytrader$needsSort) return;
-		handytrader$needsSort = false;
 
 		// On a re-sort (bookmark toggle or offer refresh), track which actual trade
 		// was selected so we can preserve the selection across the reorder.
 		boolean isResort = handytrader$sortedToActual != null;
 		int oldActualIndex = -1;
-		if (isResort && shopItem >= 0 && shopItem < handytrader$sortedToActual.length) {
-			oldActualIndex = handytrader$sortedToActual[shopItem];
+		if (isResort && selectedOfferIndex >= 0 && selectedOfferIndex < handytrader$sortedToActual.length) {
+			oldActualIndex = handytrader$sortedToActual[selectedOfferIndex];
 		}
 
 		// Capture the server's original order on first sort (or after server refresh).
-		// This stays as a side-effect — it's lazy memoization, not part of the sort
-		// decision proper.
 		if (handytrader$originalOffers == null || handytrader$originalOffers.size() != currentOffers.size()) {
 			handytrader$originalOffers = new ArrayList<>(currentOffers);
 		}
@@ -142,23 +139,61 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 			if (mapping.sortedToActual() != null) {
 				for (int i = 0; i < mapping.sortedToActual().length; i++) {
 					if (mapping.sortedToActual()[i] == oldActualIndex) {
-						shopItem = i;
+						selectedOfferIndex = i;
 						break;
 					}
 				}
 			} else {
 				// No favorites — offers restored to original order
-				shopItem = oldActualIndex;
+				selectedOfferIndex = oldActualIndex;
 			}
-			// Update the container's selection hint so the result slot stays correct.
-			// Do NOT call postButtonClick() here — it sends a network packet and moves
-			// items during rendering, causing race conditions with the server that
-			// make items flash in and out of payment slots.
-			this.menu.setSelectionHint(shopItem);
+			// Keep the container's selection hint in step so the result slot stays correct.
+			// Do NOT call selectTrade() here — it sends a packet and moves items.
+			this.menu.setSelectionHint(selectedOfferIndex);
 		}
-		// On initial sort (screen open): shopItem stays at 0, which selects the
-		// first trade in sorted order (the top favorite). No setSelectionHint needed
-		// since the container's default selectionHint is also 0.
+	}
+
+	/** Remember the freshly built trade buttons (in offer order) for hit-testing and drawing. */
+	@Inject(method = "tradesChanged()V", at = @At("TAIL"))
+	private void handytrader$captureButtons(CallbackInfo ci) {
+		handytrader$tradeButtons.clear();
+		if (tradeArea == null) return;
+		tradeArea.visitChildren(element -> {
+			if (element instanceof ContainerEventHandler container) {
+				for (GuiEventListener child : container.children()) {
+					if (child instanceof Button button) handytrader$tradeButtons.add(button);
+				}
+			}
+		});
+	}
+
+	/**
+	 * Index of the trade whose button is under the cursor and inside the visible part of the
+	 * scroll area, or -1.
+	 */
+	@Unique
+	private int handytrader$buttonAt(double mouseX, double mouseY) {
+		if (tradeArea == null) return -1;
+		if (mouseX < tradeArea.getX() || mouseX >= tradeArea.getX() + tradeArea.getWidth()
+				|| mouseY < tradeArea.getY() || mouseY >= tradeArea.getY() + tradeArea.getHeight()) {
+			return -1;
+		}
+		int n = Math.min(handytrader$tradeButtons.size(), this.menu.getOffers().size());
+		for (int i = 0; i < n; i++) {
+			AbstractWidget b = handytrader$tradeButtons.get(i);
+			if (mouseX >= b.getX() && mouseX < b.getX() + b.getWidth()
+					&& mouseY >= b.getY() && mouseY < b.getY() + b.getHeight()) {
+				return i;
+			}
+		}
+		return -1;
+	}
+
+	@Unique
+	private static boolean handytrader$inCorner(AbstractWidget b, double mouseX, double mouseY) {
+		int hitSize = BOOKMARK_SIZE + BOOKMARK_INSET + 1;
+		return mouseX >= b.getX() && mouseX < b.getX() + hitSize
+				&& mouseY >= b.getY() && mouseY < b.getY() + hitSize;
 	}
 
 	/**
@@ -237,16 +272,16 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 	 * order back to the server's original order.
 	 *
 	 * This wraps only the {@code new ServerboundSelectTradePacket(index)} construction
-	 * inside vanilla {@code postButtonClick} via MixinExtras, rather than cancelling the
+	 * inside vanilla {@code selectTrade} via MixinExtras, rather than cancelling the
 	 * whole method. The earlier full-method-replace ({@code @Inject} + {@code ci.cancel()})
-	 * broke compatibility with mods that inject at the TAIL/RETURN of postButtonClick —
+	 * broke compatibility with mods that inject at the TAIL/RETURN of this method (postButtonClick before 26.4) —
 	 * notably Villager Trading Plus (Easier Villager Trading), whose "trade all on click"
 	 * runs at {@code @At("RETURN")} of this method. Cancelling at HEAD meant RETURN was
 	 * never reached, so its one-click bulk trade silently fell back to vanilla behaviour
 	 * (see issue #20).
 	 *
 	 * By only swapping the packet's index we let vanilla run to completion: setSelectionHint
-	 * and tryMoveItems still receive the sorted {@code shopItem} (correct for the reordered
+	 * and tryMoveItems still receive the sorted index (correct for the reordered
 	 * client offer list), the server receives the original index (correct trade selected),
 	 * and downstream injectors fire normally.
 	 *
@@ -255,7 +290,7 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 	 * this same constructor; WrapOperation does not share that failure mode.
 	 */
 	@WrapOperation(
-			method = "postButtonClick()V",
+			method = "selectTrade(I)V",
 			at = @At(value = "NEW", target = "(I)Lnet/minecraft/network/protocol/game/ServerboundSelectTradePacket;"))
 	private ServerboundSelectTradePacket handytrader$remapSelectTradeIndex(
 			int index, Operation<ServerboundSelectTradePacket> original) {
@@ -268,40 +303,41 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 
 	// -- Render favorites overlay --
 
-	@Inject(method = "extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIF)V", at = @At("TAIL"))
-	private void handytrader$renderFavorites(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY,
-											  float partialTick, CallbackInfo ci) {
+	@Inject(method = "extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V", at = @At("TAIL"))
+	private void handytrader$renderFavorites(GuiGraphicsExtractor guiGraphics, CallbackInfo ci) {
 		if (handytrader$villagerUUID == null) return;
 		if (!HandyTraderConfig.get().enableFavorites) return;
+		if (tradeArea == null) return;
 
 		MerchantOffers offers = this.menu.getOffers();
-		if (offers.isEmpty()) return;
+		int n = Math.min(handytrader$tradeButtons.size(), offers.size());
+		if (n == 0) return;
 
-		int buttonX = this.leftPos + BUTTON_X_OFFSET;
-		int buttonStartY = this.topPos + BUTTON_Y_OFFSET;
+		int mouseX = guiGraphics.mouseX();
+		int mouseY = guiGraphics.mouseY();
+		int hovered = handytrader$buttonAt(mouseX, mouseY);
 
-		for (int i = 0; i < VISIBLE_BUTTONS; i++) {
-			int offerIndex = i + this.scrollOff;
-			if (offerIndex >= offers.size()) break;
-
-			MerchantOffer offer = offers.get(offerIndex);
-			String tradeHash = TradeHash.hash(offer);
-			boolean isFavorite = TradeFavorites.isFavorite(handytrader$villagerUUID, tradeHash);
-
-			int buttonY = buttonStartY + i * BUTTON_HEIGHT;
-			int cornerX = buttonX + BOOKMARK_INSET;
-			int cornerY = buttonY + BOOKMARK_INSET + 1;
-			int hitSize = BOOKMARK_SIZE + BOOKMARK_INSET + 1;
-			boolean isCornerHovered = mouseX >= buttonX && mouseX < buttonX + hitSize
-					&& mouseY >= buttonY && mouseY < buttonY + hitSize;
+		// Buttons scroll; clip to the visible trade list like vanilla does.
+		guiGraphics.enableScissor(tradeArea.getX(), tradeArea.getY(),
+				tradeArea.getX() + tradeArea.getWidth(), tradeArea.getY() + tradeArea.getHeight());
+		for (int i = 0; i < n; i++) {
+			AbstractWidget b = handytrader$tradeButtons.get(i);
+			if (b.getY() + b.getHeight() <= tradeArea.getY()
+					|| b.getY() >= tradeArea.getY() + tradeArea.getHeight()) {
+				continue;
+			}
+			boolean isFavorite = TradeFavorites.isFavorite(handytrader$villagerUUID, TradeHash.hash(offers.get(i)));
+			boolean isCornerHovered = i == hovered && handytrader$inCorner(b, mouseX, mouseY);
+			int cornerX = b.getX() + BOOKMARK_INSET;
+			int cornerY = b.getY() + BOOKMARK_INSET + 1;
 
 			if (isFavorite) {
-				BookmarkPalette palette = isCornerHovered ? STAR_HOVER : STAR_NORMAL;
-				handytrader$drawBookmarkCorner(guiGraphics, cornerX, cornerY, palette);
+				handytrader$drawBookmarkCorner(guiGraphics, cornerX, cornerY, isCornerHovered ? STAR_HOVER : STAR_NORMAL);
 			} else if (isCornerHovered) {
 				handytrader$drawBookmarkCorner(guiGraphics, cornerX, cornerY, EMPTY_HOVER);
 			}
 		}
+		guiGraphics.disableScissor();
 	}
 
 	// -- Bookmark-corner hover tooltip (discoverability) --
@@ -310,52 +346,35 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 	 * Show a hint when the cursor is over our bookmark corner: what a click does, and — for
 	 * favorites — the otherwise-invisible shift-click bulk-trade gesture.
 	 *
-	 * This runs at {@code @At("HEAD")}, before vanilla sets the trade button's item tooltip.
-	 * The tooltip slot is first-wins (it ignores later writers unless forced), so setting ours
-	 * here both wins on the corner and leaves vanilla's trade-info tooltip intact everywhere
-	 * else on the button (where we don't set anything).
+	 * This runs at {@code @At("HEAD")}, before the trade buttons set their item tooltips.
+	 * The tooltip slot is first-wins, so ours wins on the corner and vanilla's trade-info
+	 * tooltip stays intact everywhere else on the button.
 	 */
-	@Inject(method = "extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IIF)V", at = @At("HEAD"))
-	private void handytrader$cornerTooltip(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY,
-										   float partialTick, CallbackInfo ci) {
+	@Inject(method = "extractContents(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V", at = @At("HEAD"))
+	private void handytrader$cornerTooltip(GuiGraphicsExtractor guiGraphics, CallbackInfo ci) {
 		if (handytrader$villagerUUID == null) return;
 		if (!HandyTraderConfig.get().enableFavorites) return;
 
-		MerchantOffers offers = this.menu.getOffers();
-		if (offers.isEmpty()) return;
+		int mouseX = guiGraphics.mouseX();
+		int mouseY = guiGraphics.mouseY();
+		int i = handytrader$buttonAt(mouseX, mouseY);
+		if (i < 0 || !handytrader$inCorner(handytrader$tradeButtons.get(i), mouseX, mouseY)) return;
 
-		int buttonX = this.leftPos + BUTTON_X_OFFSET;
-		int buttonStartY = this.topPos + BUTTON_Y_OFFSET;
-		int hitSize = BOOKMARK_SIZE + BOOKMARK_INSET + 1;
+		MerchantOffer offer = this.menu.getOffers().get(i);
+		boolean isFavorite = TradeFavorites.isFavorite(handytrader$villagerUUID, TradeHash.hash(offer));
 
-		for (int i = 0; i < VISIBLE_BUTTONS; i++) {
-			int offerIndex = i + this.scrollOff;
-			if (offerIndex >= offers.size()) break;
-
-			int buttonY = buttonStartY + i * BUTTON_HEIGHT;
-			if (mouseX < buttonX || mouseX >= buttonX + hitSize
-					|| mouseY < buttonY || mouseY >= buttonY + hitSize) {
-				continue;
-			}
-
-			MerchantOffer offer = offers.get(offerIndex);
-			boolean isFavorite = TradeFavorites.isFavorite(
-					handytrader$villagerUUID, TradeHash.hash(offer));
-
-			List<Component> lines = new ArrayList<>(2);
-			lines.add(Component.translatable(isFavorite
-					? "tooltip.handytrader.unfavorite"
-					: "tooltip.handytrader.favorite"));
-			// The shift-click bulk gesture applies to favorites always, and to every
-			// trade when bulkTradeAllTrades is on — hint wherever it's actually usable.
-			if (HandyTraderConfig.get().enableBulkTrade
-					&& (isFavorite || HandyTraderConfig.get().bulkTradeAllTrades)) {
-				lines.add(Component.translatable("tooltip.handytrader.bulkHint")
-						.withStyle(ChatFormatting.GRAY));
-			}
-			guiGraphics.setTooltipForNextFrame(this.font, lines, java.util.Optional.empty(), mouseX, mouseY);
-			return;
+		List<Component> lines = new ArrayList<>(2);
+		lines.add(Component.translatable(isFavorite
+				? "tooltip.handytrader.unfavorite"
+				: "tooltip.handytrader.favorite"));
+		// The shift-click bulk gesture applies to favorites always, and to every
+		// trade when bulkTradeAllTrades is on — hint wherever it's actually usable.
+		if (HandyTraderConfig.get().enableBulkTrade
+				&& (isFavorite || HandyTraderConfig.get().bulkTradeAllTrades)) {
+			lines.add(Component.translatable("tooltip.handytrader.bulkHint")
+					.withStyle(ChatFormatting.GRAY));
 		}
+		guiGraphics.setTooltipForNextFrame(this.font, lines, java.util.Optional.empty(), mouseX, mouseY);
 	}
 
 	@Unique
@@ -380,61 +399,43 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 	// -- Bookmark click handling --
 
 	@Inject(method = "mouseClicked(Lnet/minecraft/client/input/MouseButtonEvent;Z)Z", at = @At("HEAD"), cancellable = true)
-	private void handytrader$onBookmarkClick(MouseButtonEvent event, boolean bl,
+	private void handytrader$onBookmarkClick(MouseButtonEvent event, boolean doubleClick,
 											  CallbackInfoReturnable<Boolean> cir) {
 		if (handytrader$villagerUUID == null) return;
 		if (!HandyTraderConfig.get().enableFavorites) return;
-		// Raw mouse button, not the container click button: 26.3's SDL input numbers the left
+		// Raw mouse button, not the container click button: SDL input numbers the left
 		// button 1 (it was 0 under GLFW), so compare against the constant.
 		if (event.button() != InputConstants.MOUSE_BUTTON_LEFT) return;
 
-		double mouseX = event.x();
-		double mouseY = event.y();
-		MerchantOffers offers = this.menu.getOffers();
-		int buttonX = this.leftPos + BUTTON_X_OFFSET;
-		int buttonStartY = this.topPos + BUTTON_Y_OFFSET;
+		int i = handytrader$buttonAt(event.x(), event.y());
+		if (i < 0) return;
+		MerchantOffer offer = this.menu.getOffers().get(i);
 
-		for (int i = 0; i < VISIBLE_BUTTONS; i++) {
-			int offerIndex = i + this.scrollOff;
-			if (offerIndex >= offers.size()) break;
-
-			int buttonY = buttonStartY + i * BUTTON_HEIGHT;
-
-			// Bulk-trade: Shift-click anywhere on a trade's button repeats it until the
-			// inputs run out or the villager locks the trade. Scoped to favorites by
-			// default; bulkTradeAllTrades extends it to every trade. Shift takes priority
-			// over the corner toggle so the whole button is the bulk target.
-			if (HandyTraderConfig.get().enableBulkTrade
-					&& event.hasShiftDown()
-					&& mouseX >= buttonX && mouseX < buttonX + BUTTON_WIDTH
-					&& mouseY >= buttonY && mouseY < buttonY + BUTTON_HEIGHT) {
-				MerchantOffer offer = offers.get(offerIndex);
-				boolean isFav = TradeFavorites.isFavorite(handytrader$villagerUUID, TradeHash.hash(offer));
-				if (isFav || HandyTraderConfig.get().bulkTradeAllTrades) {
-					handytrader$bulkTrade(offerIndex);
-					cir.setReturnValue(true);
-					return;
-				}
-			}
-
-			// Bookmark corner (top-left of the button): plain click toggles the favorite.
-			int hitSize = BOOKMARK_SIZE + BOOKMARK_INSET + 1;
-			if (mouseX >= buttonX && mouseX < buttonX + hitSize
-					&& mouseY >= buttonY && mouseY < buttonY + hitSize) {
-				MerchantOffer offer = offers.get(offerIndex);
-				String tradeHash = TradeHash.hash(offer);
-				TradeFavorites.toggleFavorite(handytrader$villagerUUID, tradeHash);
-				TradeFavorites.save();
-
-				// Trigger re-sort on next frame
-				handytrader$needsSort = true;
-
-				Minecraft.getInstance().player.playSound(
-						SoundEvents.AMETHYST_BLOCK_CHIME, 0.3F, 1.2F);
-
+		// Bulk-trade: Shift-click anywhere on a trade's button repeats it until the
+		// inputs run out or the villager locks the trade. Scoped to favorites by
+		// default; bulkTradeAllTrades extends it to every trade. Shift takes priority
+		// over the corner toggle so the whole button is the bulk target.
+		if (HandyTraderConfig.get().enableBulkTrade && event.hasShiftDown()) {
+			boolean isFav = TradeFavorites.isFavorite(handytrader$villagerUUID, TradeHash.hash(offer));
+			if (isFav || HandyTraderConfig.get().bulkTradeAllTrades) {
+				handytrader$bulkTrade(i);
 				cir.setReturnValue(true);
 				return;
 			}
+		}
+
+		// Bookmark corner (top-left of the button): plain click toggles the favorite.
+		if (handytrader$inCorner(handytrader$tradeButtons.get(i), event.x(), event.y())) {
+			TradeFavorites.toggleFavorite(handytrader$villagerUUID, TradeHash.hash(offer));
+			TradeFavorites.save();
+
+			// Re-sort and rebuild the buttons now.
+			this.tradesChanged();
+
+			Minecraft.getInstance().player.playSound(
+					SoundEvents.AMETHYST_BLOCK_CHIME, 0.3F, 1.2F);
+
+			cir.setReturnValue(true);
 		}
 	}
 
@@ -442,7 +443,7 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 	 * Repeat the trade at {@code sortedIndex} (client/sorted order) until the player runs
 	 * out of inputs, the trade goes out of stock, or the configured cap is hit.
 	 *
-	 * Each pass mirrors exactly what a human does — {@link #postButtonClick()} selects the
+	 * Each pass mirrors exactly what a human does — {@link #selectTrade(int)} selects the
 	 * trade and auto-fills the payment slots (our {@code @WrapOperation} remaps the outgoing
 	 * index to server order), then a {@code QUICK_MOVE} on the result slot takes the output,
 	 * just like a shift-click. Every step sends the same real packets in order, so the server
@@ -469,7 +470,6 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 		int remainingUses = Math.max(0, offer.getMaxUses() - offer.getUses());
 		int limit = Math.min(max, remainingUses);
 
-		this.shopItem = sortedIndex;
 		Slot resultSlot = this.menu.getSlot(RESULT_SLOT);
 
 		int traded = 0;
@@ -477,13 +477,18 @@ public abstract class MerchantScreenMixin extends AbstractContainerScreen<Mercha
 			if (offer.isOutOfStock()) break;
 
 			// Select the trade + auto-fill payment from inventory + notify the server.
-			this.postButtonClick();
+			this.selectTrade(sortedIndex);
 
 			// Payment couldn't be satisfied (inventory exhausted) — nothing left to take.
 			if (!resultSlot.hasItem()) break;
+			// Leftover payment can match a cheaper trade (vanilla falls back to any offer the
+			// payment pays for); only ever take the trade the player shift-clicked.
+			if (!ItemStack.isSameItemSameComponents(resultSlot.getItem(), offer.getResult())) break;
 
 			// Take the trade output exactly like a shift-click on the result slot.
-			this.slotClicked(resultSlot, RESULT_SLOT, 0, ContainerInput.QUICK_MOVE);
+			// 26.4 passes slot widgets here; with null, vanilla uses the slot index
+			// and sends the same click (the widget only adds bundle-scroll handling).
+			this.slotClicked(null, RESULT_SLOT, 0, ContainerInput.QUICK_MOVE);
 			traded++;
 		}
 

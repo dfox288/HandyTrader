@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "handytrader-gametest",
+  "version": "1.0.0",
+  "name": "Handy Trader game tests",
+  "environment": "*",
+  "entrypoints": {
+    "fabric-client-gametest": ["dev.handy.mods.handytrader.gametest.TraderClientGameTest"]
+  },
+  "depends": { "handytrader": "*" }
+}

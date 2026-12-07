@@ -28,6 +28,18 @@ loom {
 	}
 }
 
+fabricApi {
+	// Client game tests: `./gradlew runClientGameTest` drives a real client in a fresh
+	// world (src/gametest, never shipped). Run them on every MC port.
+	configureTests {
+		createSourceSet = true
+		modId = "handytrader-gametest"
+		enableGameTests = false
+		enableClientGameTests = true
+		eula = true
+	}
+}
+
 dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
