@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0
+
+Updated for the **Minecraft 26.4** release.
+
+- Bookmarking trades, sorting favorites to the top and Shift-click bulk trading work with 26.4's redesigned villager trading screen.
+- Bulk trading only ever repeats the trade you Shift-clicked, even when your last payment items would fit a cheaper trade.
+- Requires Fabric API for 26.4. To change settings in-game, install **ModMenu** and **YACL** (both have 26.4 versions).
+
 ## 2.5.0-beta.1
 
 Test build for **Minecraft 26.4** (built and tested on 26.4 Release Candidate 1). A full 2.5.0 release follows once 26.4 is out.

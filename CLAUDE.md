@@ -6,9 +6,9 @@ A Fabric mod that adds star/favorite toggles to the villager trading UI. Favorit
 
 ## Tech Stack
 
-- **Minecraft**: 26.4-rc-1 (unobfuscated — no mappings needed)
+- **Minecraft**: 26.4 (unobfuscated — no mappings needed)
 - **Fabric Loader**: 0.20.1
-- **Fabric API**: 0.169.1+26.4
+- **Fabric API**: 0.169.2+26.4
 - **Fabric Loom**: 1.19.7 (Gradle 9.9.3)
 - **Java**: 25
 - **YACL**: 3.9.11+26.4-fabric (soft dependency, via Modrinth Maven `maven.modrinth:yacl`)
