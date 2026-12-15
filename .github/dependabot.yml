@@ -9,3 +9,8 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # gradle/actions v6 moved caching into a proprietary component under Gradle's
+      # Terms of Use. Stay on v5 (MIT) unless the owner decides to accept them.
+      - dependency-name: "gradle/actions*"
+        versions: [">=6"]
